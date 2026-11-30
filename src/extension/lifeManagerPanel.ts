@@ -8,25 +8,31 @@ import { fetchMonsterIndex, fivetoolsImage, getLib } from "./bestiary";
 import { action, h, rerender, ui, type Child } from "./dom";
 import { obrGateway } from "./obrGateway";
 import { roomSystem } from "./roomSettings";
+import { receiveEncounterFromLifeManager } from "./lifeManagerTransfer";
 
 let input = "";
 let encounter: TacticalEncounter | undefined;
 let tokens: { id: string; name: string }[] = [];
 let selections: Record<string, string> = {};
 let outcome = "";
+let resultCapturedAt = 0;
 let sceneEncounter: string | undefined;
 let seconds = "";
 let disposition: Disposition | undefined;
 let notice = "";
 let generation = 0;
+let receiveRequest: AbortController | undefined;
 
 export function resetLifeManagerPanel() {
   generation++;
+  receiveRequest?.abort();
+  receiveRequest = undefined;
   input = "";
   encounter = undefined;
   tokens = [];
   selections = {};
   outcome = "";
+  resultCapturedAt = 0;
   sceneEncounter = undefined;
   seconds = "";
   disposition = undefined;
@@ -77,10 +83,49 @@ async function loadLinkedEncounter() {
   outcome = "";
 }
 
+export function capturedLifeManagerResult(): { json: string; at: number } | undefined {
+  if (outcome) return { json: outcome, at: resultCapturedAt };
+}
+
+export async function previewLinkedEncounter(json: string): Promise<boolean> {
+  const epoch = generation;
+  if (await OBR.player.getRole() !== "GM") throw new Error("Open Butler as GM in the intended scene and try again.");
+  if (roomSystem().rules !== "2024") throw new Error("This encounter needs the room’s 2024 rules.");
+  if (epoch !== generation) throw new Error("The scene changed. Open the handoff again.");
+  const parsed = parseTacticalEncounter(json);
+  if (encounter?.id === parsed.id && input === json) return false;
+  const active = await activeLifeManagerHandoff(obrGateway);
+  if (active.id === parsed.id) return false;
+  if (epoch !== generation) throw new Error("The scene changed. Open the handoff again.");
+  await preview(json);
+  if (epoch !== generation) throw new Error("The scene changed. Open the handoff again.");
+  input = json;
+  notice = "Encounter received. Review the token mapping before importing.";
+  return true;
+}
+
+async function receiveEncounter() {
+  const request = new AbortController();
+  receiveRequest = request;
+  const epoch = generation;
+  notice = "";
+  try {
+    await receiveEncounterFromLifeManager(async (json) => {
+      if (epoch !== generation) throw new Error("The scene changed. Open the handoff again.");
+      if (!await previewLinkedEncounter(json)) notice = "This encounter is already available in the scene or preview.";
+    }, request.signal);
+  } catch (error) {
+    if (epoch === generation) notice = error instanceof Error ? error.message : "Could not receive the encounter.";
+  } finally {
+    if (receiveRequest === request) receiveRequest = undefined;
+  }
+}
+
 export function renderLifeManagerPanel(): Child {
   return h("details", { className: "panel", open: true },
     h("summary", {}, "D&D Life Manager"),
     h("div", { className: "stack" },
+      h("button", { disabled: ui.busy || !!receiveRequest, onclick: action(receiveEncounter) }, "Receive from Life Manager"),
       h("label", {}, "Encounter file", h("input", {
         type: "file", accept: ".json,application/json", disabled: ui.busy,
         onchange: (event: Event) => void action(async () => {
@@ -125,6 +170,7 @@ export function renderLifeManagerPanel(): Child {
           const result = await lifeManagerResult(obrGateway, Number(seconds), undefined, disposition);
           if (result.encounterId !== sceneEncounter) throw new Error("The linked encounter changed. Review the scene again.");
           outcome = JSON.stringify(result, null, 2);
+          resultCapturedAt = Date.now();
         }) }, "Capture result"),
         outcome ? h("div", { className: "row" },
           h("button", { onclick: () => download(outcome) }, "Download result"),

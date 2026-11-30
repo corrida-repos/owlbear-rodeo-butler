@@ -13,12 +13,17 @@ import { action, check, h, measure, rerender, store, ui, type Child } from "./do
 import { obrGateway } from "./obrGateway";
 import { createRoster } from "./roster";
 import { renderPartyPanel } from "./partyPanel";
+import { campaignSnapshot, downloadCampaignSnapshot, sendCampaignToLifeManager, type CampaignSnapshot } from "./lifeManagerTransfer";
 
 import { bookmarkButton, DDB_ORIGIN, onDdbExport } from "./ddbLink";
 
 const roster = createRoster("party");
 
 let party: PartyPackage | null = null;
+let snapshot: CampaignSnapshot | null = null;
+let transfer: AbortController | null = null;
+let transferNotice = "";
+let sceneGeneration = 0;
 let preview: PartyPreview | null = null;
 let report: PartySyncReport | null = null;
 let waiting = false;
@@ -55,13 +60,18 @@ function loadPortraits(p: PartyPackage): Promise<unknown> {
 }
 
 async function loadParty(data: unknown) {
+  const scene = sceneGeneration;
   const j: any = typeof data === "string" ? (() => {
     try { return JSON.parse(data); } catch { throw new Error("That isn't a party export. On D&D Beyond, open your campaign page and click the “Copy party” bookmark first."); }
   })() : data;
   const p: PartyPackage = j?.schema === DDB_EXPORT_SCHEMA ? partyFromDdbExport(j) : j?.schema === PARTY_SCHEMA ? j : (() => { throw new Error("Not a D&D Beyond party export."); })();
+  const nextPreview = await previewParty(p, obrGateway);
+  if (scene !== sceneGeneration) return null;
   party = p;
   report = null;
-  preview = await previewParty(p, obrGateway);
+  preview = nextPreview;
+  snapshot = preview.isGM && !preview.errors.length ? campaignSnapshot(j) : null;
+  transferNotice = "";
   pasteOpen = false;
   pasteText = "";
   if (p.campaign.id) { store.set("butler.ddbCampaign", JSON.stringify({ id: p.campaign.id, name: p.campaign.name })); setupOpen = false; }
@@ -76,11 +86,13 @@ function canSync(pv: PartyPreview) {
 async function receive(bundle: unknown) {
   waiting = false;
   const p = await loadParty(bundle);
+  if (!p) return;
   const loading = loadPortraits(p);
   // Wait (up to 8 s) for the portraits only if this sync uses one: a new token, or a token not already showing it.
   const portraitUrl = (m: PartyPackage["members"][number]) => (m.avatarUrl ? circularTokenUrl(m.avatarUrl.split("?")[0]!) : null);
   const needsPortrait = preview?.rows.some((r) => portraitUrl(r.member) && (r.item ? opts.portraits && r.item.image?.url !== portraitUrl(r.member) : opts.createMissing));
   if (needsPortrait) await Promise.race([loading, new Promise((r) => setTimeout(r, 8000))]);
+  if (party !== p) return;
   if (preview && canSync(preview) && preview.rows.every((r) => r.item || (opts.createMissing && !r.ambiguous.length))) await doSync();
   else await OBR.notification.show("Party received from D&D Beyond — check the preview, then press Sync party.", "WARNING");
 }
@@ -107,7 +119,7 @@ async function pasteFromClipboard() {
   if (!text.trim()) { pasteHint = "Your clipboard is empty — click the D&D Beyond bookmark first, or paste here:"; pasteOpen = true; return; }
   waiting = false;
   const p = await loadParty(text);
-  void loadPortraits(p);
+  if (p) void loadPortraits(p);
 }
 
 async function doSync() {
@@ -140,7 +152,7 @@ function renderSync(): Child {
   const c = campaign();
   const fileInput = h("input", { type: "file", accept: ".json,application/json", onchange: action(async () => {
     const f = fileInput.files?.[0];
-    if (f) { waiting = false; const p = await loadParty(await f.text()); void loadPortraits(p); }
+    if (f) { waiting = false; const p = await loadParty(await f.text()); if (p) void loadPortraits(p); }
   }) }) as HTMLInputElement;
   const bookmark = bookmarkButton();
   return h("div", { className: "panel" },
@@ -150,6 +162,7 @@ function renderSync(): Child {
       c ? `Opens “${c.name}” on D&D Beyond. Click the bookmark there and the party is updated here.`
         : "Opens your campaigns on D&D Beyond. Open the campaign you DM, click the bookmark, and the party is updated here."),
     waiting ? h("div", { className: "small warn", style: "margin-top:6px" }, "Waiting for the bookmark on the D&D Beyond tab…") : null,
+    snapshot && preview?.isGM ? renderLifeManagerTransfer(snapshot) : null,
     h("details", { open: setupOpen, ontoggle: (e: Event) => { setupOpen = (e.target as HTMLDetailsElement).open; }, style: "margin-top:8px" },
       h("summary", { className: "small" }, c ? "Bookmark setup and other ways to load" : "First time: set up the bookmark"),
       h("p", { className: "small" }, "Drag this button to your browser's bookmarks bar once (drag it again if you set it up before this version):"),
@@ -162,7 +175,30 @@ function renderSync(): Child {
     pasteOpen || showFallback ? h("div", { style: "margin-top:6px" },
       h("div", { className: "small warn" }, pasteHint),
       h("textarea", { placeholder: "Paste the party here (Ctrl+V)", oninput: (e: Event) => { pasteText = (e.target as HTMLTextAreaElement).value; } }, pasteText),
-      h("button", { onclick: action(async () => { const p = await loadParty(pasteText); showFallback = false; void loadPortraits(p); }) }, "Load")) : null);
+      h("button", { onclick: action(async () => { const p = await loadParty(pasteText); showFallback = false; if (p) void loadPortraits(p); }) }, "Load")) : null);
+}
+
+function renderLifeManagerTransfer(current: CampaignSnapshot): Child {
+  return h("div", { className: "stack", style: "margin-top:8px" },
+    h("div", { className: "row" },
+      h("button", { className: "secondary", disabled: !!transfer || ui.busy || waiting, onclick: action(async () => {
+        if (!preview?.isGM || snapshot !== current || transfer) return;
+        const request = new AbortController();
+        transfer = request;
+        transferNotice = "Connecting to Life Manager…";
+        try {
+          await sendCampaignToLifeManager(current, request.signal);
+          if (transfer === request) transferNotice = "Ready to review in your Life Manager tab.";
+        } catch (error) {
+          if (transfer === request) transferNotice = error instanceof Error ? error.message : "Could not send the campaign.";
+        } finally {
+          if (transfer === request) transfer = null;
+        }
+      }) }, "Send to Life Manager"),
+      h("button", { className: "secondary", onclick: () => downloadCampaignSnapshot(current) }, "Download campaign JSON")),
+    h("div", { className: "small muted" }, `${current.campaign.name || "Campaign"} · ${new Date(current.fetchedAt).toLocaleString()}`),
+    transferNotice ? h("div", { className: "small", role: "status" }, transferNotice) : null,
+  );
 }
 
 function renderPreview(p: PartyPackage, pv: PartyPreview): Child[] {
@@ -222,6 +258,10 @@ function renderReport(r: PartySyncReport): Child {
       ...r.skipped.map((x) => h("li", { className: "warn" }, x))));
 }
 
+export function latestCampaignSnapshot(): CampaignSnapshot | null {
+  return snapshot;
+}
+
 export function renderPartyTab(): Child[] {
   const nodes: Child[] = [renderPartyPanel(), renderSync()];
   if (report) nodes.push(renderReport(report));
@@ -229,4 +269,14 @@ export function renderPartyTab(): Child[] {
   nodes.push(...roster.render());
   return nodes;
 }
-export function resetPartyTab() { party = null; preview = null; report = null; waiting = false; }
+export function resetPartyTab() {
+  sceneGeneration++;
+  transfer?.abort();
+  transfer = null;
+  transferNotice = "";
+  snapshot = null;
+  party = null;
+  preview = null;
+  report = null;
+  waiting = false;
+}

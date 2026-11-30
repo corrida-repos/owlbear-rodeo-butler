@@ -8,9 +8,10 @@ import OBR from "@owlbear-rodeo/sdk";
 import { refreshCombat, renderCombatTab, resetCombatTab } from "./combatTab";
 import { refreshDmTab, renderDmTab, resetDmTab } from "./dmTab";
 import { h, rerender, setRerender, store, ui, type Child } from "./dom";
-import { renderLifeManagerPanel, resetLifeManagerPanel } from "./lifeManagerPanel";
+import { capturedLifeManagerResult, previewLinkedEncounter, renderLifeManagerPanel, resetLifeManagerPanel } from "./lifeManagerPanel";
 import { renderPackageTab, resetPackageTab } from "./packageTab";
-import { renderPartyTab, resetPartyTab } from "./partyTab";
+import { latestCampaignSnapshot, renderPartyTab, resetPartyTab } from "./partyTab";
+import { linkLifeManager } from "./lifeManagerTransfer";
 import { refreshPlayersTab, renderPlayersTab, resetPlayersTab } from "./playersTab";
 import { initPlayerItems, renderPlayerView } from "./playerView";
 import { createRoster } from "./roster";
@@ -27,6 +28,9 @@ let sceneReady = true;
 let packageOpen = false;
 let role: "GM" | "PLAYER" | null = null;
 let playerPending = false;
+let stopLifeManagerLink: (() => void) | undefined;
+let lifeManagerLink: "closed" | "connecting" | "linked" = "closed";
+let lifeManagerLinkNotice = "";
 document.addEventListener("focusout", () => { if (playerPending) { playerPending = false; setTimeout(render, 0); } });
 
 const creatures = createRoster("creature");
@@ -40,6 +44,45 @@ function renderCreaturesTab(): Child[] {
       h("summary", {}, "Prepared encounter (map + positioned creatures in one file)"),
       packageOpen ? h("div", { className: "stack", style: "margin-top:8px" }, ...renderPackageTab()) : null),
   ];
+}
+
+function beginLifeManagerLink() {
+  if (role !== "GM" || !sceneReady || lifeManagerLink !== "closed") return;
+  stopLifeManagerLink = linkLifeManager({
+    status(state, message) {
+      lifeManagerLink = state;
+      lifeManagerLinkNotice = message ?? "";
+      rerender();
+    },
+    update() {
+      if (role !== "GM" || !sceneReady) return;
+      const campaign = latestCampaignSnapshot();
+      const result = capturedLifeManagerResult();
+      if (result) return {
+        kind: "result",
+        data: result.json,
+        campaign: campaign && Date.parse(campaign.fetchedAt) > result.at ? campaign : undefined,
+      };
+      if (campaign) return { kind: "campaign", data: campaign };
+    },
+    async encounter(json) {
+      if (role !== "GM" || !sceneReady) return;
+      if (await previewLinkedEncounter(json)) {
+        tab = "creatures";
+        store.set("butler.tab", tab);
+        rerender();
+      }
+    },
+  });
+}
+
+function renderLifeManagerLink(): Child {
+  if (lifeManagerLink === "closed" && tab !== "creatures" && tab !== "party") return null;
+  return h("div", { className: "panel row between" },
+    h("span", { className: "small", role: "status" }, lifeManagerLinkNotice || (lifeManagerLink === "linked" ? "Life Manager linked · sync on tab switch" : lifeManagerLink === "connecting" ? "Linking to Life Manager…" : "Sync when switching apps")),
+    lifeManagerLink === "closed"
+      ? h("button", { className: "small secondary", onclick: beginLifeManagerLink }, "Link Life Manager")
+      : h("button", { className: "small secondary", onclick: () => stopLifeManagerLink?.() }, "Disconnect"));
 }
 
 function render() {
@@ -60,6 +103,7 @@ function render() {
       h("button", { className: t === tab ? "on" : "", onclick: () => { tab = t; store.set("butler.tab", t); ui.error = ""; if (t === "combat") refreshCombat(true); if (t === "tracker") refreshTracker(true); if (t === "players") refreshPlayersTab(true); if (t === "dm") refreshDmTab(true); rerender(); } }, label))),
   ];
   if (!sceneReady) nodes.push(h("div", { className: "panel warn" }, "Open a scene in Owlbear — this panel updates when it's ready."));
+  if (role === "GM" && sceneReady) nodes.push(renderLifeManagerLink());
   if (ui.error) nodes.push(h("div", { className: "panel bad" }, ui.error, " ", h("button", { className: "icon", onclick: () => { ui.error = ""; rerender(); } }, "✕")));
   nodes.push(...(tab === "tracker" ? renderTrackerTab() : tab === "players" ? renderPlayersTab() : tab === "creatures" ? renderCreaturesTab() : tab === "party" ? renderPartyTab() : tab === "dm" ? renderDmTab() : renderCombatTab()));
   app.replaceChildren(...nodes.filter((n): n is Node | string => !!n));
@@ -76,13 +120,14 @@ if (OBR.isAvailable) {
     OBR.player.onChange((p) => {
       if (p.role === role) return;
       role = p.role;
+      if (role !== "GM") stopLifeManagerLink?.();
       if (role === "PLAYER" && sceneReady) void initPlayerItems(() => render()).then(render);
       render();
     });
     // Subscribe first, so a scene that becomes ready while we're still starting up isn't missed.
     OBR.scene.onReadyChange((r) => {
       sceneReady = r;
-      if (!r) { resetLifeManagerPanel(); resetPackageTab(); resetPartyTab(); resetCombatTab(); resetTrackerTab(); resetPartyPanel(); resetPlayersTab(); resetDmTab(); }
+      if (!r) { stopLifeManagerLink?.(); resetLifeManagerPanel(); resetPackageTab(); resetPartyTab(); resetCombatTab(); resetTrackerTab(); resetPartyPanel(); resetPlayersTab(); resetDmTab(); }
       else if (role === "PLAYER") void initPlayerItems(() => render()).then(render);
       else if (tab === "tracker") refreshTracker(true);
       else if (tab === "combat") refreshCombat(true);
